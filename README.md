@@ -58,13 +58,13 @@ Instructions for getting your METACULUS_TOKEN, OPENROUTER_API_KEY, or optional s
 To run a different script under the same workflows, edit the `uv run python main.py` line in the appropriate file under `.github/workflows/` and replace `main.py` with your script. The workflows that exist:
 - `test_bot.yaml` — manual-trigger smoke test against the bot-testing-area tournament.
 - `run_bot_on_tournament.yaml` — every 20 min on the live AIB tournament + MiniBench.
-- `run_bot_on_metaculus_cup.yaml` — Metaculus Cup, manual trigger only (its every-2-days schedule is commented out so it does not spend the LLM budget).
+- `run_bot_on_metaculus_cup.yaml` — every 2 days on the Metaculus Cup. To keep it from spending the LLM budget, turn it off in the Actions tab (select the workflow, then "Disable workflow").
 
 **To run `main_with_no_framework.py` via GitHub Actions instead of `main.py`:** open the workflow file you want and change `uv run python main.py` to `uv run python main_with_no_framework.py`. That's the only change required.
 
 ## LLM budget
 Every LLM role uses one low-cost OpenRouter model (`CHEAP_MODEL` in `main.py`). Two guards keep spending down:
-- Before forecasting, `main.py` reads the OpenRouter key's total spend from `GET https://openrouter.ai/api/v1/key`. At or above the limit (default $80) it logs `BUDGET LIMIT REACHED` and exits without forecasting. If the spend cannot be read it exits with an error instead of forecasting blind. Change the limit with the `OPENROUTER_BUDGET_LIMIT_USD` env var, or in GitHub Actions with a repository variable of that name (Settings → Secrets and variables → Actions → Variables).
+- Before forecasting, `main.py` reads the OpenRouter key's total spend from `GET https://openrouter.ai/api/v1/key`. At or above the limit (default $80) it logs `BUDGET LIMIT REACHED` and exits without forecasting. If the spend cannot be read it exits with an error instead of forecasting blind. The $80 default is `DEFAULT_BUDGET_LIMIT_USD` in `cost_controls.py` and needs no setup. Set the `OPENROUTER_BUDGET_LIMIT_USD` env var to override it (in GitHub Actions, add it to the workflow's `env:` block).
 - During a run, a cost manager stops new LLM calls once the run would take spend past the limit.
 
 Each run logs the LLM cost of every question and the run total, and writes the total to the GitHub Actions job summary.
