@@ -22,6 +22,7 @@ from forecasting_tools import (
     ForecastBot,
     GeneralLlm,
     MetaculusClient,
+    MonetaryCostManager,
     MetaculusQuestion,
     MultipleChoiceQuestion,
     NumericDistribution,
@@ -41,9 +42,21 @@ from forecasting_tools import (
     structure_output,
 )
 from integrations.keenable_searcher import KeenableSearcher
+from cost_controls import (
+    BudgetCheckError,
+    check_openrouter_budget,
+    log_and_summarize_costs,
+    write_job_summary,
+)
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
+
+# Low-cost model used for every LLM role (default/summarizer/researcher/parser).
+# GPT-6 Luna on OpenRouter: $0.10 per 1M input tokens, $0.50 per 1M output tokens
+# (checked 2026-12-12 at https://openrouter.ai/api/v1/models). Only OpenAI,
+# Anthropic and Google models are covered by the Metaculus-donated credits.
+CHEAP_MODEL = "openrouter/openai/gpt-6-luna"
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -704,12 +717,36 @@ if __name__ == "__main__":
     run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
 
     check_environment(strict=True)
+
+    # Budget guard: read the OpenRouter key's total spend before forecasting
+    # and stop once it reaches the limit (default $80, see cost_controls.py).
+    # If the usage cannot be read we fail closed rather than spend blind.
+    try:
+        budget = check_openrouter_budget()
+    except BudgetCheckError as e:
+        logger.error(f"Budget check failed, not forecasting: {e}")
+        write_job_summary(f"## LLM cost\n\nBudget check failed, not forecasting: {e}")
+        raise SystemExit(1)
+    if budget.over_budget:
+        message = (
+            f"BUDGET LIMIT REACHED: OpenRouter usage ${budget.usage_usd:.2f} is at or "
+            f"above the ${budget.limit_usd:.2f} limit. Skipping forecasting."
+        )
+        logger.warning(message)
+        write_job_summary(f"## LLM cost\n\n{message}")
+        raise SystemExit(0)
+    logger.info(
+        f"OpenRouter usage ${budget.usage_usd:.2f} of the ${budget.limit_usd:.2f} "
+        f"limit (${budget.remaining_usd:.2f} left)."
+    )
+
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    # Configure the bot. The `llms=` block below is commented out to use
-    # whichever default models forecasting-tools picks based on your env vars;
-    # uncomment and edit to pin specific models.
+    # Configure the bot. Every role uses CHEAP_MODEL. Expected cost is about
+    # $0.03 per question with 1 research report x 5 predictions, against a
+    # $0.50 per question budget ($100 / ~200 questions). max_tokens caps each
+    # call, so one runaway response costs at most about 1 cent.
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
         predictions_per_research_report=5,
@@ -718,17 +755,36 @@ if __name__ == "__main__":
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        # llms={
-        #     "default": GeneralLlm(
-        #         model="openrouter/openai/gpt-4o",
-        #         temperature=0.3,
-        #         timeout=40,
-        #         allowed_tries=2,
-        #     ),
-        #     "summarizer": "openai/gpt-4o-mini",
-        #     "researcher": "asknews/news-summaries",
-        #     "parser": "openai/gpt-4o-mini",
-        # },
+        llms={
+            "default": GeneralLlm(
+                model=CHEAP_MODEL,
+                reasoning_effort="medium",
+                max_tokens=16000,
+                timeout=180,
+                allowed_tries=2,
+            ),
+            "summarizer": GeneralLlm(
+                model=CHEAP_MODEL,
+                reasoning_effort="low",
+                max_tokens=4000,
+                timeout=120,
+                allowed_tries=2,
+            ),
+            "researcher": GeneralLlm(
+                model=CHEAP_MODEL,
+                reasoning_effort="medium",
+                max_tokens=12000,
+                timeout=180,
+                allowed_tries=2,
+            ),
+            "parser": GeneralLlm(
+                model=CHEAP_MODEL,
+                reasoning_effort="low",
+                max_tokens=4000,
+                timeout=120,
+                allowed_tries=2,
+            ),
+        },
     )
 
     # Per-mode tournament URL shown in the summary banner footer. These
@@ -743,42 +799,53 @@ if __name__ == "__main__":
     # Dispatch on mode. Each branch produces a list of ForecastReport (or
     # exceptions, since return_exceptions=True) which then flows into the
     # summary printers below.
+    # The run-level cost manager sums the LLM cost of every question (failed
+    # ones included) and refuses new LLM calls once this run alone would push
+    # spend past the budget limit.
     client = MetaculusClient()
-    if run_mode == "tournament":
-        seasonal_tournament_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+    with MonetaryCostManager(hard_limit=budget.remaining_usd) as run_cost_manager:
+        if run_mode == "tournament":
+            seasonal_tournament_reports = asyncio.run(
+                template_bot.forecast_on_tournament(
+                    client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+                )
             )
-        )
-        minibench_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_MINIBENCH_ID, return_exceptions=True
+            minibench_reports = asyncio.run(
+                template_bot.forecast_on_tournament(
+                    client.CURRENT_MINIBENCH_ID, return_exceptions=True
+                )
             )
-        )
-        forecast_reports = seasonal_tournament_reports + minibench_reports
-    elif run_mode == "metaculus_cup":
-        # The Metaculus Cup may be uninitialized near the start of a season
-        # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
-        # MetaculusClient.AI_2027_TOURNAMENT_ID = "ai-2027" are also valid
-        # targets here.
-        template_bot.skip_previously_forecasted_questions = False
-        forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
+            forecast_reports = seasonal_tournament_reports + minibench_reports
+        elif run_mode == "metaculus_cup":
+            # The Metaculus Cup may be uninitialized near the start of a season
+            # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
+            # MetaculusClient.AI_2027_TOURNAMENT_ID = "ai-2027" are also valid
+            # targets here.
+            template_bot.skip_previously_forecasted_questions = False
+            forecast_reports = asyncio.run(
+                template_bot.forecast_on_tournament(
+                    client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
+                )
             )
-        )
-    elif run_mode == "test_questions":
-        # The bot-testing-area tournament contains all question types and is
-        # the recommended target for smoke-testing your bot.
-        # https://www.metaculus.com/tournament/bot-testing-area/
-        template_bot.skip_previously_forecasted_questions = False
-        forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                "bot-testing-area", return_exceptions=True
+        elif run_mode == "test_questions":
+            # The bot-testing-area tournament contains all question types and is
+            # the recommended target for smoke-testing your bot.
+            # https://www.metaculus.com/tournament/bot-testing-area/
+            template_bot.skip_previously_forecasted_questions = False
+            forecast_reports = asyncio.run(
+                template_bot.forecast_on_tournament(
+                    "bot-testing-area", return_exceptions=True
+                )
             )
-        )
+        run_total_cost = run_cost_manager.current_usage
 
     template_bot.log_report_summary(forecast_reports)
+    log_and_summarize_costs(
+        forecast_reports,
+        run_total_usd=run_total_cost,
+        run_mode=run_mode,
+        budget=budget,
+    )
     print_run_summary_banner(
         forecast_reports,
         will_publish=publish_to_metaculus,
