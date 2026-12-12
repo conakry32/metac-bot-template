@@ -837,6 +837,8 @@ if __name__ == "__main__":
                     "bot-testing-area", return_exceptions=True
                 )
             )
+        else:
+            raise SystemExit(f"Unknown run_mode: {run_mode!r}")
         run_total_cost = run_cost_manager.current_usage
 
     template_bot.log_report_summary(forecast_reports)

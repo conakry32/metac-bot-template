@@ -123,7 +123,7 @@ def log_and_summarize_costs(
     from forecasting_tools import ForecastReport
 
     valid = [r for r in forecast_reports if isinstance(r, ForecastReport)]
-    failed = [r for r in forecast_reports if isinstance(r, BaseException)]
+    failed = [r for r in forecast_reports if not isinstance(r, ForecastReport)]
 
     for report in valid:
         cost = report.price_estimate or 0.0
